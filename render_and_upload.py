@@ -317,7 +317,7 @@ def generate_sfx_bed(total_sec: float, cue_times: list[float], out_wav: Path):
         if end <= start:
             continue
         lt = np.linspace(0.0, 1.0, end - start, dtype=np.float32)
-        env = np.sin(np.pi * lt) ** 1.5
+        env = np.maximum(0.0, np.sin(np.pi * lt)) ** 1.5
         chime = 0.045 * env * np.sin(2 * np.pi * (320.0 + 180.0 * lt) * lt)
         audio[start:end] += chime
 
@@ -588,7 +588,8 @@ async def main():
             global_frame += 1
 
     proc.stdin.close()
-    _, err = proc.communicate()
+    err = proc.stderr.read()
+    proc.wait()
     if proc.returncode != 0:
         raise RuntimeError(f"FFmpeg failed:\n{err.decode('utf-8', errors='replace')[-2000:]}")
 
