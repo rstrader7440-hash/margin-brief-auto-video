@@ -164,7 +164,7 @@ def expand_long_script(topic: Dict) -> List[Tuple[str, str, str]]:
     if key:
         try:
             prompt = f"Write a gripping Hindi-Devanagari YouTube documentary JSON for The Margin Brief on: {topic['long_title']}. Verified facts ONLY: {topic['facts']}. Return JSON key 'chapters': list of 9 [tag, title, body] items (~1450 total words, shock hook, open loops, no invented numbers)."
-            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-flash:generateContent?key={key}",
+            r = requests.post(f"https://generativelanguage.googleapis.com/v1beta/models/gemini-3.8-flash:generateContent?key={key}",
                 json={"contents": [{"parts": [{"text": prompt}]}], "generationConfig": {"responseMimeType": "application/json"}}, timeout=75)
             r.raise_for_status()
             chs = json.loads(r.json()["candidates"][0]["content"]["parts"][0]["text"]).get("chapters", [])
