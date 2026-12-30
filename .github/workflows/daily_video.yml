@@ -57,6 +57,8 @@ jobs:
           fi
 
       - name: Render video, v3 thumbnail & lock used topic
+        env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
         run: |
           if [ -n "${{ inputs.topic }}" ]; then
             python3 render_and_upload.py --mode "${{ steps.pick_mode.outputs.mode }}" --topic "${{ inputs.topic }}" --out-dir output --mark-used
