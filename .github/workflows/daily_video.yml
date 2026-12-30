@@ -1,10 +1,26 @@
-name: Daily Zero-Touch YouTube Video
+name: Daily Margin Brief Video (Anti-Duplicate Short + Long)
 
 on:
   schedule:
-    # 12:00 UTC = 5:30 PM IST (finishes ~5:35-6:00 PM IST ahead of 7:00 PM IST)
-    - cron: '0 12 * * *'
+    # Morning Paradox Short: 8:00 AM IST (02:30 UTC)
+    - cron: '30 2 * * *'
+    # Evening Documentary Long: 7:00 PM IST (13:30 UTC)
+    - cron: '30 13 * * *'
   workflow_dispatch:
+    inputs:
+      mode:
+        description: 'Video format to build & publish'
+        required: true
+        default: 'short'
+        type: choice
+        options:
+          - short
+          - long
+      topic:
+        description: 'Optional unused topic slug override'
+        required: false
+        default: ''
+        type: string
 
 permissions:
   contents: write
@@ -12,8 +28,6 @@ permissions:
 jobs:
   build_and_publish:
     runs-on: ubuntu-latest
-    timeout-minutes: 25
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -23,73 +37,69 @@ jobs:
         with:
           python-version: '3.11'
 
-      - name: Install FFmpeg and Devanagari + Latin fonts
+      - name: Install system dependencies (FFmpeg + Hindi fonts)
         run: |
-          sudo apt-get update -qq
-          sudo apt-get install -y --no-install-recommends ffmpeg fonts-noto-core fonts-dejavu-core fonts-liberation
+          sudo apt-get update
+          sudo apt-get install -y ffmpeg fonts-noto-core fonts-dejavu-core fonts-liberation
 
       - name: Install Python dependencies
-        run: |
-          python -m pip install --upgrade pip
-          pip install -r requirements.txt
+        run: pip install -r requirements.txt
 
-      - name: Render animated video, thumbnail & metadata
+      - name: Determine video mode (short vs long)
+        id: pick_mode
         run: |
-          python render_and_upload.py
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "mode=${{ inputs.mode }}" >> "$GITHUB_OUTPUT"
+          elif [ "${{ github.event.schedule }}" = "30 2 * * *" ]; then
+            echo "mode=short" >> "$GITHUB_OUTPUT"
+          else
+            echo "mode=long" >> "$GITHUB_OUTPUT"
+          fi
 
-      - name: Verify outputs exist
+      - name: Render video, v3 thumbnail & lock used topic
         run: |
-          ls -lh out/
-          cat out/metadata.json
+          if [ -n "${{ inputs.topic }}" ]; then
+            python3 render_and_upload.py --mode "${{ steps.pick_mode.outputs.mode }}" --topic "${{ inputs.topic }}" --out-dir output --mark-used
+          else
+            python3 render_and_upload.py --mode "${{ steps.pick_mode.outputs.mode }}" --out-dir output --mark-used
+          fi
 
-      - name: Publish Release Assets & Trigger Make.com Webhook
+      - name: Create GitHub Release and trigger Make.com webhook
         env:
           GH_TOKEN: ${{ github.token }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
         run: |
-          if [ -z "$MAKE_WEBHOOK_URL" ]; then
-            echo "ERROR: MAKE_WEBHOOK_URL secret is not set in repository Secrets."
-            exit 1
-          fi
-
-          RUN_TAG="daily-$(date -u +%Y%m%d-%H%M%S)"
-          MP4_PATH=$(python -c "import json; print(json.load(open('out/metadata.json'))['mp4_path'])")
-          THUMB_PATH=$(python -c "import json; print(json.load(open('out/metadata.json'))['thumb_path'])")
-          TITLE=$(python -c "import json; print(json.load(open('out/metadata.json'))['title'])")
-
-          gh release create "$RUN_TAG" "$MP4_PATH" "$THUMB_PATH" \
+          MODE="${{ steps.pick_mode.outputs.mode }}"
+          TAG="${MODE}-$(date -u +%Y%m%d-%H%M%S)"
+          VIDEO_FILE=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['video_file'])")
+          THUMB_FILE=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['thumb_file'])")
+          TITLE=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['title'])")
+          gh release create "$TAG" "output/$VIDEO_FILE" "output/$THUMB_FILE" \
             --title "$TITLE" \
-            --notes "Automated daily release for The Margin Brief ($RUN_TAG)"
+            --notes "Automated $MODE build for The Margin Brief"
 
-          VIDEO_URL=$(gh release view "$RUN_TAG" --json assets --jq '.assets[] | select(.name | endswith(".mp4")) | .url')
-          THUMB_URL=$(gh release view "$RUN_TAG" --json assets --jq '.assets[] | select(.name | endswith(".png")) | .url')
+          VIDEO_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${VIDEO_FILE}"
+          THUMB_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${THUMB_FILE}"
 
-          echo "VIDEO_URL=$VIDEO_URL"
-          echo "THUMB_URL=$THUMB_URL"
-
-          python - << PYEOF
-          import json, os, urllib.request, sys
-
-          meta = json.load(open("out/metadata.json", "r", encoding="utf-8"))
+          python3 - << EOF
+          import json, os, requests
+          meta = json.load(open("output/metadata.json", encoding="utf-8"))
           payload = {
+              "video_url": "${VIDEO_URL}",
+              "thumb_url": "${THUMB_URL}",
               "title": meta["title"],
               "description": meta["description"],
-              "video_url": "$VIDEO_URL",
-              "thumb_url": "$THUMB_URL",
-              "filename": meta["filename"],
+              "mode": meta["mode"],
+              "duration_sec": meta["duration_sec"],
           }
-          data = json.dumps(payload).encode("utf-8")
-          req = urllib.request.Request(
-              os.environ["MAKE_WEBHOOK_URL"],
-              data=data,
-              headers={"Content-Type": "application/json"},
-              method="POST",
-          )
-          try:
-              with urllib.request.urlopen(req, timeout=30) as resp:
-                  body = resp.read().decode("utf-8", errors="replace")
-                  print(f"Make.com HTTP {resp.status}: {body}")
-          except Exception as e:
-              print(f"ERROR posting to Make.com webhook: {e}", file=sys.stderr)
-              sys.exit(1)
-          PYEOF
+          r = requests.post(os.environ["MAKE_WEBHOOK_URL"], json=payload, timeout=30)
+          print(f"Make.com HTTP {r.status_code}: {r.text[:200]}")
+          r.raise_for_status()
+          EOF
+
+      - name: Commit updated used_topics.json (anti-duplicate lock)
+        run: |
+          git config user.name "margin-brief-bot"
+          git config user.email "margin-brief-bot@users.noreply.github.com"
+          git add used_topics.json
+          git diff --cached --quiet || (git commit -m "chore: mark published topic in used_topics.json" && git push)
