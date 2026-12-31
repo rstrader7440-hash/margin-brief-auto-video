@@ -70,25 +70,27 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           MAKE_WEBHOOK_URL: ${{ secrets.MAKE_WEBHOOK_URL }}
+          REPO_NAME: ${{ github.repository }}
         run: |
           MODE="${{ steps.pick_mode.outputs.mode }}"
           TAG="${MODE}-$(date -u +%Y%m%d-%H%M%S)"
           VIDEO_FILE=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['video_file'])")
           THUMB_FILE=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['thumb_file'])")
           TITLE=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['title'])")
+          DUR=$(python3 -c "import json; print(json.load(open('output/metadata.json'))['duration_sec'])")
           gh release create "$TAG" "output/$VIDEO_FILE" "output/$THUMB_FILE" \
             --title "$TITLE" \
-            --notes "Automated $MODE build for The Margin Brief"
+            --notes "Automated $MODE build (${DUR}s) for The Margin Brief"
 
-          VIDEO_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${VIDEO_FILE}"
-          THUMB_URL="https://github.com/${{ github.repository }}/releases/download/${TAG}/${THUMB_FILE}"
+          VIDEO_URL="https://github.com/${REPO_NAME}/releases/download/${TAG}/${VIDEO_FILE}"
+          THUMB_URL="https://github.com/${REPO_NAME}/releases/download/${TAG}/${THUMB_FILE}"
 
-          python3 - << EOF
+          VIDEO_URL="$VIDEO_URL" THUMB_URL="$THUMB_URL" python3 - << 'EOF'
           import json, os, requests
           meta = json.load(open("output/metadata.json", encoding="utf-8"))
           payload = {
-              "video_url": "${VIDEO_URL}",
-              "thumb_url": "${THUMB_URL}",
+              "video_url": os.environ["VIDEO_URL"],
+              "thumb_url": os.environ["THUMB_URL"],
               "title": meta["title"],
               "description": meta["description"],
               "mode": meta["mode"],
@@ -99,9 +101,9 @@ jobs:
           r.raise_for_status()
           EOF
 
-      - name: Commit updated used_topics.json (anti-duplicate lock)
+      - name: Commit updated used_topics.json (anti-duplicate lock with rebase)
         run: |
           git config user.name "margin-brief-bot"
           git config user.email "margin-brief-bot@users.noreply.github.com"
           git add used_topics.json
-          git diff --cached --quiet || (git commit -m "chore: mark published topic in used_topics.json" && git push)
+          git diff --cached --quiet || (git commit -m "chore: mark published topic in used_topics.json" && git pull --rebase origin main && git push)
