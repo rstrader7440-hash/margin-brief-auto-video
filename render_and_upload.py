@@ -448,7 +448,7 @@ def main() -> int:
             + "\n\nFair Use Section 107 / AI-Assisted content.\n#businesscasestudy #themarginbrief"
         )
 
-    asyncio.run(edge_tts.Communicate(text=text, voice="hi-IN-MadhurNeural", rate="+3%").save(str(vo)))
+    asyncio.run(edge_tts.Communicate(text=text, voice="hi-IN-SwaraNeural" if a.mode == "short" else "hi-IN-MadhurNeural", rate="+20%").save(str(vo)))
     dur = float(
         subprocess.check_output(
             ["ffprobe", "-v", "error", "-show_entries", "format=duration",
