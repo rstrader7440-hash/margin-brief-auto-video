@@ -1,10 +1,12 @@
 #!/usr/bin/env python3
-"""The Margin Brief — Zero-Touch Dual-Format Engine (v6.2 TTS-Retry + 40-55s Short Guard)."""
+"""The Margin Brief — Zero-Touch Dual-Format Engine (v7.0 Visual Scene + Ken Burns + TTS-Retry)."""
 from __future__ import annotations
 import argparse, asyncio, hashlib, json, math, os, re, subprocess, sys, time
 import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Dict, List, Optional, Tuple
+from io import BytesIO
+from urllib.parse import quote
 import edge_tts, numpy as np, requests
 from PIL import Image, ImageDraw, ImageFont
 
@@ -370,6 +372,109 @@ def make_bg(w: int, h: int, accent, phase: float = 0.0) -> Image.Image:
     return Image.fromarray(arr, "RGB")
 
 
+def _fetch_scene_image(prompt: str, w: int, h: int, seed: int, fallback_img: Optional[Image.Image] = None) -> Optional[Image.Image]:
+    """Fetch a free 2D editorial cartoon scene (₹0, no API key) via Pollinations.ai."""
+    styled = (
+        f"Crisp 2D animated business documentary illustration, clean cel-shaded editorial cartoon style, "
+        f"rich warm-and-navy cinematic lighting, expressive Indian business characters, no text, no watermark: {prompt}"
+    )
+    url = f"https://image.pollinations.ai/prompt/{quote(styled)}?width={w}&height={h}&nologo=true&seed={seed}"
+    for attempt in range(1, 3):
+        try:
+            r = requests.get(url, timeout=45, headers={"User-Agent": "Mozilla/5.0 MarginBriefBot/2.0"})
+            if r.status_code == 200 and len(r.content) > 12000:
+                img = Image.open(BytesIO(r.content)).convert("RGB")
+                # Cover-crop cleanly to target aspect ratio
+                tw, th = w, h
+                scale = max(tw / img.width, th / img.height)
+                nw, nh = max(tw, int(img.width * scale)), max(th, int(img.height * scale))
+                img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                left, top = (nw - tw) // 2, (nh - th) // 2
+                return img.crop((left, top, left + tw, top + th))
+        except Exception as e:
+            print(f"Scene fetch warn (attempt {attempt}/2, seed={seed}): {e}")
+            time.sleep(3)
+    return fallback_img
+
+
+def _fetch_commons_fallback(query: str, w: int, h: int) -> Optional[Image.Image]:
+    """Secondary ₹0 free real-photo fallback from Wikimedia Commons if Pollinations is unreachable."""
+    try:
+        r = requests.get(
+            "https://commons.wikimedia.org/w/api.php",
+            params={
+                "action": "query", "generator": "search", "gsrnamespace": 6,
+                "gsrsearch": query, "gsrlimit": 3, "prop": "imageinfo",
+                "iiprop": "url|mime", "iiurlwidth": w, "format": "json",
+            },
+            timeout=20,
+            headers={"User-Agent": "MarginBriefBot/2.0 (https://youtube.com/@rstraderrstrader)"},
+        )
+        pages = (r.json().get("query", {}) or {}).get("pages", {})
+        for p in pages.values():
+            ii = (p.get("imageinfo") or [{}])[0]
+            mime = ii.get("mime", "")
+            u = ii.get("thumburl") or ii.get("url")
+            if u and mime in ("image/jpeg", "image/png"):
+                ir = requests.get(u, timeout=25, headers={"User-Agent": "MarginBriefBot/2.0"})
+                if ir.status_code == 200 and len(ir.content) > 15000:
+                    img = Image.open(BytesIO(ir.content)).convert("RGB")
+                    scale = max(w / img.width, h / img.height)
+                    nw, nh = max(w, int(img.width * scale)), max(h, int(img.height * scale))
+                    img = img.resize((nw, nh), Image.Resampling.LANCZOS)
+                    left, top = (nw - w) // 2, (nh - h) // 2
+                    return img.crop((left, top, left + w, top + h))
+    except Exception as e:
+        print(f"Wikimedia fallback warn ({query}): {e}")
+    return None
+
+
+def _ken_burns_frame(base: Image.Image, w: int, h: int, prog: float, style_idx: int) -> Image.Image:
+    """Smooth continuous camera zoom/pan so every shot feels alive (no frozen slides)."""
+    # Slight overscan (1.0 -> 1.14)
+    p = max(0.0, min(1.0, prog))
+    mode = style_idx % 4
+    if mode == 0:  # slow zoom in center
+        zoom, px, py = 1.0 + 0.12 * p, 0.5, 0.5
+    elif mode == 1:  # slow zoom out center-right
+        zoom, px, py = 1.12 - 0.10 * p, 0.5 + 0.18 * (1 - p), 0.45
+    elif mode == 2:  # slow pan left -> right
+        zoom, px, py = 1.10, 0.15 + 0.70 * p, 0.5
+    else:  # slow pan right -> left + slight zoom
+        zoom, px, py = 1.06 + 0.08 * p, 0.85 - 0.70 * p, 0.48
+    cw, ch = max(1, int(w / zoom)), max(1, int(h / zoom))
+    max_x, max_y = max(0, base.width - cw), max(0, base.height - ch)
+    x0, y0 = int(max_x * px), int(max_y * py)
+    return base.crop((x0, y0, x0 + cw, y0 + ch)).resize((w, h), Image.Resampling.BILINEAR)
+
+
+def _draw_caption_band(img: Image.Image, text: str, w: int, h: int, is_short: bool) -> Image.Image:
+    """Crisp translucent bottom subtitle band (never covers the whole scene illustration)."""
+    rgba = img.convert("RGBA")
+    ov = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    od = ImageDraw.Draw(ov)
+    band_h = 330 if is_short else 165
+    y0 = h - band_h - (220 if is_short else 22)
+    od.rectangle((0, y0, w, y0 + band_h), fill=(8, 12, 22, 178))
+    img = Image.alpha_composite(rgba, ov).convert("RGB")
+    d = ImageDraw.Draw(img)
+    fsize = 44 if is_short else 33
+    font = _font(FONTS_BOLD, fsize)
+    lines = _wrap(d, text, font, w - (120 if is_short else 160))[:3]
+    line_gap = 60 if is_short else 46
+    total_h = len(lines) * line_gap
+    cy = y0 + (band_h - total_h) // 2 + line_gap // 2
+    for ln in lines:
+        _stext(d, (w // 2, cy), ln, font, (255, 255, 255), 3, "mm")
+        cy += line_gap
+    return img
+
+
+def _split_sentences(text: str) -> List[str]:
+    parts = [s.strip() for s in re.split(r"[।.!?]+", text) if s.strip()]
+    return parts or [text.strip()]
+
+
 def make_thumb(topic: Dict, out: Path) -> None:
     w, h = 1280, 720
     img = Image.new("RGB", (w, h), (12, 16, 26))
@@ -531,54 +636,102 @@ def main() -> int:
     if a.mode == "short" and (dur < 40 or dur > 58):
         print(f"WARNING: Short duration {dur:.1f}s is outside 40-55s target window!")
 
+    # Build per-scene prompts & chapter sentence timings (synced proportionally to word count)
+    if a.mode == "short":
+        sents_all = _split_sentences(text)
+        n_scenes = min(4, max(2, len(sents_all)))
+        scene_prompts = [
+            f"{topic['left']} vs {topic['right']}, Indian business case study scene {i+1}: {topic['short_title']} — {sents_all[min(len(sents_all)-1, i)]}"
+            for i in range(n_scenes)
+        ]
+        chapters_sents = [(chapters_meta[0][0], chapters_meta[0][1], sents_all)]
+    else:
+        scene_prompts = [
+            f"{topic['long_title']}, scene {i+1}: {tg} {t} — {b[:140]}"
+            for i, (tg, t, b) in enumerate(chs)
+        ]
+        chapters_sents = [(tg, t, _split_sentences(b)) for tg, t, b in chs]
+
+    # Fetch real story-specific 2D scenes (Pollinations.ai free, fallback Wikimedia Commons, last-resort gradient)
+    scene_imgs: List[Image.Image] = []
+    last_good: Optional[Image.Image] = None
+    brand_q = topic["slug"].replace("_", " ")
+    for i, sp in enumerate(scene_prompts):
+        print(f"Fetching visual scene {i+1}/{len(scene_prompts)}...")
+        im = _fetch_scene_image(sp, w, h, seed=100 + i * 37 + len(topic["slug"]), fallback_img=None)
+        if im is None:
+            im = _fetch_commons_fallback(brand_q, w, h)
+        if im is None:
+            im = last_good if last_good is not None else make_bg(w, h, accents[i % len(accents)], phase=i * 1.1)
+        else:
+            last_good = im
+        scene_imgs.append(im)
+
+    # Precompute sentence weights across each chapter for tighter VO-to-visual sync
+    chapter_weights = [max(1, sum(len(s.split()) for s in s_list)) for _, _, s_list in chapters_sents]
+    total_w = float(sum(chapter_weights))
     nf = max(1, int(math.ceil(dur * fps)))
-    sents = [s.strip() for s in text.replace("।", ".").split(".") if s.strip()] or [text]
+    ch_bounds: List[Tuple[int, int]] = []
+    cursor = 0.0
+    for cw in chapter_weights:
+        nxt = cursor + (cw / total_w) * nf
+        ch_bounds.append((int(cursor), max(int(cursor) + 1, int(nxt))))
+        cursor = nxt
+    ch_bounds[-1] = (ch_bounds[-1][0], nf)
+    xfade_frames = max(1, int(0.5 * fps))
 
     def gen():
         for i in range(nf):
             prog = i / max(1, nf - 1)
-            sec_idx = min(len(chapters_meta) - 1, int(prog * len(chapters_meta)))
-            tg, ch_title = chapters_meta[sec_idx]
-            img = make_bg(w, h, accents[sec_idx % len(accents)], phase=prog * 6.0)
+            sec_idx = len(ch_bounds) - 1
+            for ci, (f0, f1) in enumerate(ch_bounds):
+                if f0 <= i < f1:
+                    sec_idx = ci
+                    break
+            f0, f1 = ch_bounds[sec_idx]
+            sec_prog = (i - f0) / max(1, f1 - f0)
+            tg, ch_title, s_list = chapters_sents[sec_idx]
+            scene_idx = sec_idx % len(scene_imgs) if a.mode == "long" else min(len(scene_imgs) - 1, int(prog * len(scene_imgs)))
+            img = _ken_burns_frame(scene_imgs[scene_idx], w, h, sec_prog, scene_idx)
+            # Smooth 0.5s crossfade from previous scene
+            if sec_idx > 0 and (i - f0) < xfade_frames:
+                prev_idx = (sec_idx - 1) % len(scene_imgs) if a.mode == "long" else max(0, scene_idx - 1)
+                prev_img = _ken_burns_frame(scene_imgs[prev_idx], w, h, 1.0, prev_idx)
+                alpha = (i - f0) / float(xfade_frames)
+                img = Image.blend(prev_img, img, alpha)
+            # Pick synced sentence inside current chapter proportional to word count
+            s_weights = [max(1, len(s.split())) for s in s_list]
+            sw_tot = float(sum(s_weights))
+            acc = 0.0
+            cap = s_list[-1]
+            for s_txt, sw in zip(s_list, s_weights):
+                acc += sw / sw_tot
+                if sec_prog <= acc:
+                    cap = s_txt
+                    break
+            img = _draw_caption_band(img, cap, w, h, is_short=(a.mode == "short"))
             d = ImageDraw.Draw(img)
-            d.rectangle((0, 0, int(w * prog), 10), fill=(245, 158, 11))
+            # Thin top progress bar
+            d.rectangle((0, 0, int(w * prog), 8), fill=(245, 158, 11))
             if a.mode == "short":
-                _stext(d, (w // 2, 120), topic["hook"], _font(FONTS_BOLD, 64), (255, 255, 255), 5, "mm")
-                cap = sents[min(len(sents) - 1, int(prog * len(sents)))]
-                cy = 1090
-                for ln in _wrap(d, cap, _font(FONTS_BOLD, 46), w - 140)[:4]:
-                    _stext(d, (w // 2, cy), ln, _font(FONTS_BOLD, 46), (255, 255, 255), 4, "mm")
-                    cy += 64
+                _stext(d, (w // 2, 105), topic["hook"], _font(FONTS_BOLD, 56), (255, 224, 92), 5, "mm")
+                # Compact floating metric pills at top (never covers center character art)
+                mx = max(b[1] for b in topic["bars"]) or 1.0
+                for bi, (lbl, val, txt, col) in enumerate(topic["bars"][:2]):
+                    px = 60 + bi * (w // 2 - 40)
+                    d.rounded_rectangle((px, 165, px + (w // 2 - 80), 245), 14, fill=(10, 14, 24), outline=col, width=3)
+                    d.text((px + 18, 205), f"{lbl}: {txt}", font=_font(FONTS_LATIN, 28), fill=(255, 255, 255), anchor="lm")
             else:
-                d.rounded_rectangle((56, 36, 340, 82), 10, fill=accents[sec_idx % len(accents)])
-                d.text((198, 59), tg, font=_font(FONTS_LATIN, 22), fill=(12, 16, 26), anchor="mm")
-                _stext(d, (364, 59), ch_title[:46], _font(FONTS_LATIN, 28), (255, 255, 255), 3, "lm")
-                cap = sents[min(len(sents) - 1, int(prog * len(sents)))]
-                cy = 225
-                for ln in _wrap(d, cap, _font(FONTS_BOLD, 36), w - 150)[:4]:
-                    _stext(d, (w // 2, cy), ln, _font(FONTS_BOLD, 36), (255, 255, 255), 4, "mm")
-                    cy += 52
-            mx = max(b[1] for b in topic["bars"]) or 1.0
-            for bi, (lbl, val, txt, col) in enumerate(topic["bars"]):
-                highlight = (sec_idx + bi) % len(topic["bars"]) == 0
-                if a.mode == "short":
-                    y = 420 + bi * 145
-                    bx0, bx1 = 100, w - 100
-                    d.rounded_rectangle((bx0, y, bx1, y + 84), 14, fill=(36, 46, 70) if highlight else (24, 30, 46))
-                    d.rounded_rectangle((bx0, y, bx0 + max(24, int((bx1 - bx0) * (val / mx) * min(1, prog * 1.4))), y + 84), 14, fill=col)
-                    d.text((bx0, y - 36), lbl, font=_font(FONTS_LATIN, 34), fill=(220, 228, 240))
-                    _stext(d, (bx1 - 16, y + 42), txt, _font(FONTS_LATIN, 40), (255, 255, 255), 3, "rm")
-                else:
-                    bw = (w - 180) // len(topic["bars"])
-                    bx = 70 + bi * bw
-                    bg_card = (34, 44, 68) if highlight else (22, 28, 44)
-                    d.rounded_rectangle((bx, 530, bx + bw - 22, 656), 14, fill=bg_card, outline=col if highlight else (55, 65, 81), width=2)
-                    d.rounded_rectangle((bx + 12, 608, bx + 12 + max(16, int((bw - 46) * (val / mx) * min(1, prog * 1.4))), 636), 8, fill=col)
-                    d.text((bx + 16, 550), lbl, font=_font(FONTS_LATIN, 22), fill=(200, 210, 228))
-                    d.text((bx + bw - 34, 550), txt, font=_font(FONTS_LATIN, 28), fill=(255, 255, 255), anchor="ra")
+                d.rounded_rectangle((36, 26, 290, 68), 8, fill=accents[sec_idx % len(accents)])
+                d.text((163, 47), tg, font=_font(FONTS_LATIN, 20), fill=(12, 16, 26), anchor="mm")
+                _stext(d, (310, 47), ch_title[:44], _font(FONTS_LATIN, 24), (255, 255, 255), 3, "lm")
+                # Compact top-right metric pill rotating through verified facts
+                mlbl, _, mtxt, mcol = topic["bars"][sec_idx % len(topic["bars"])]
+                d.rounded_rectangle((w - 300, 22, w - 28, 72), 10, fill=(10, 14, 24), outline=mcol, width=3)
+                d.text((w - 164, 47), f"{mlbl}: {mtxt}", font=_font(FONTS_LATIN, 22), fill=(255, 255, 255), anchor="mm")
             yield np.asarray(img)
 
-    encode(gen(), w, h, fps, vo, mp4, crf=28 if a.mode == "short" else 29)
+    encode(gen(), w, h, fps, vo, mp4, crf=26 if a.mode == "short" else 28)
     meta = {
         "mode": a.mode,
         "slug": topic["slug"],
